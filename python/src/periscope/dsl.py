@@ -1,9 +1,14 @@
 """Periscope >> DSL compiled to a LangGraph StateGraph.
 
-Register a node with ``g(function)`` — its name is ``function.__name__``.
-``START >> g(a) >> g(b) >> END`` links those nodes. A string in the chain
-is a conditional label (``review >> "pass" >> END``); the node's router,
-passed as ``g(review, router)`` or ``review_node >> router``, returns it.
+``g(fn)`` registers a node named ``fn.__name__``. ``START >> g(a) >> g(b)``
+links nodes. A conditional branch carries its own router:
+
+    g(review) >> route(router, {"pass": END, "fail": g(act)})
+
+A node after that branch is broadcast to every target that can continue
+(``END`` is already finished, so it is skipped):
+
+    a >> route(r, {"pass": A, "fail": B}) >> C    # A >> C and B >> C
 """
 
 from __future__ import annotations
@@ -20,14 +25,15 @@ class PeriscopeError(Exception):
 
 
 class DanglingChainError(PeriscopeError):
-    """A ``>>`` chain stopped on a label and never reached a destination."""
+    """A ``>>`` chain stopped before it named a destination."""
 
     def __init__(self, chains: list[str]):
         self.chains = list(chains)
         listing = "\n".join(f"  - {chain}" for chain in chains)
         super().__init__(
-            "incomplete >> chain — a label has no destination "
-            f"(write `a >> \"yes\" >> b`, not `a >> \"yes\"`):\n{listing}"
+            "incomplete >> chain — a conditional map has no destination "
+            "(write `a >> route(router, {\"yes\": b})`, not an empty map):\n"
+            f"{listing}"
         )
 
 
@@ -50,16 +56,6 @@ def _required(kind: str) -> Callable[[Any], _Setting]:
 GP_checkpointer = _required("GP_checkpointer")
 GP_entry = _required("GP_entry")
 GP_finish = _required("GP_finish")
-
-
-class LinkRef:
-    """Returned only when a chain must keep going from a sentinel."""
-
-    def __init__(self, target: Any):
-        self.target = target
-
-    def __rshift__(self, other: object) -> Any:
-        return self.target >> other
 
 
 class _Sentinel:
@@ -89,56 +85,105 @@ def _lg(endpoint: Any) -> str:
     return endpoint.name
 
 
-class PendingLink:
-    """One conditional label waiting for the destination node."""
+class Branch:
+    """Router plus path map. Used as ``node >> route(router, {"pass": dest})``."""
 
-    def __init__(self, owner: graph, source: node, label: str):
+    def __init__(self, router: Callable[..., Any], mapping: dict):
+        if not callable(router):
+            raise TypeError("route() expects a callable router")
+        if not isinstance(mapping, dict):
+            raise TypeError("route() expects a dict of label to destination")
+        self.router = router
+        self.mapping = mapping
+
+
+def route(router: Callable[..., Any], mapping: dict) -> Branch:
+    return Branch(router, mapping)
+
+
+class _OpenMap:
+    """``node >> route(router, {})`` — listed by compile() instead of being dropped."""
+
+    def __init__(self, owner: graph, source: node):
         self.graph = owner
         self.source = source
-        self.label = label
         owner._pending.append(self)
 
     def describe(self) -> str:
-        return f"{self.source.name} >> {self.label!r}"
+        return f"{self.source.name} >> route({{}})"
 
     def __rshift__(self, other: object) -> Any:
-        if isinstance(other, str):
-            raise PeriscopeError("duplicate label in >> chain")
-        if not isinstance(other, node) and other is not END:
-            raise TypeError(f"expected a node or END after label {self.label!r}, got {other!r}")
-        if self not in self.graph._pending:
-            raise PeriscopeError(">> chain already completed")
-        self.graph._add(self.source, other, self.label)
-        self.graph._pending.remove(self)
-        return other
+        raise PeriscopeError(
+            f"node {self.source.name!r} has an empty conditional map; "
+            'write `node >> route(router, {"yes": dest})`'
+        )
+
+
+class Fan:
+    """Branch targets of one conditional map. ``>> x`` broadcasts ``x`` to each."""
+
+    def __init__(self, owner: graph, targets: list[Any]):
+        self.graph = owner
+        self.targets = targets
+
+    def __rshift__(self, other: object) -> Any:
+        if isinstance(other, (dict, Branch)):
+            raise PeriscopeError(
+                "a conditional map cannot be followed by another map; "
+                "branch again from a node"
+            )
+        dest = self.graph._resolve(other)
+        continuable: list[node] = []
+        seen: set[int] = set()
+        for target in self.targets:
+            if target is END or id(target) in seen:
+                continue
+            seen.add(id(target))
+            continuable.append(target)
+        if not continuable:
+            raise PeriscopeError("every branch ends at END, so >> has nothing to continue")
+        for target in continuable:
+            self.graph._add(target, dest, None)
+        return dest
 
 
 class node:
-    def __init__(self, g: graph, name: str, fn: Callable[..., Any], router: Callable[..., Any] | None):
+    def __init__(self, g: graph, name: str, fn: Callable[..., Any]):
         self.graph = g
         self.name = name
         self.fn = fn
-        self.router = router
 
     def __rshift__(self, other: object) -> Any:
+        if isinstance(other, Branch):
+            return self._branch(other)
+        if isinstance(other, dict):
+            raise PeriscopeError(
+                "a conditional map needs a router: "
+                'node >> route(router, {"pass": dest, "fail": other})'
+            )
         if isinstance(other, str):
-            if other == "":
-                raise PeriscopeError("a conditional label must be a non-empty string")
-            return PendingLink(self.graph, self, other)
-        if other is END or isinstance(other, node):
-            self.graph._add(self, other, None)
-            return other
-        if callable(other):
-            registered = self.graph._by_fn.get(other)
-            if registered is not None:
-                self.graph._add(self, registered, None)
-                return registered
-            self.router = other
-            return self
-        raise TypeError(
-            f"{other!r} is not a node, END, label, or router. "
-            "Link with `a >> b`, label with `a >> \"yes\" >> b`."
-        )
+            raise TypeError(
+                f"string {other!r} is not a destination. "
+                'Use route(router, {"pass": dest}).'
+            )
+        target = self.graph._resolve(other)
+        self.graph._add(self, target, None)
+        return target
+
+    def _branch(self, branch: Branch) -> _OpenMap | Fan:
+        if self in self.graph._routers:
+            raise PeriscopeError(f"node {self.name!r} already has a conditional map")
+        if not branch.mapping:
+            return _OpenMap(self.graph, self)
+        self.graph._routers[self] = branch.router
+        targets: list[Any] = []
+        for key, value in branch.mapping.items():
+            if not isinstance(key, str) or key == "":
+                raise PeriscopeError("conditional map keys must be non-empty strings")
+            dest = self.graph._resolve(value)
+            self.graph._add(self, dest, key)
+            targets.append(dest)
+        return Fan(self.graph, targets)
 
 
 class graph:
@@ -153,15 +198,17 @@ class graph:
         self._by_name: dict[str, node] = {}
         self._by_fn: dict[Callable[..., Any], node] = {}
         self._edges: list[tuple[Any, Any, str | None]] = []
-        self._pending: list[PendingLink] = []
+        self._seen: set[tuple[Any, ...]] = set()
+        self._pending: list[_OpenMap] = []
+        self._routers: dict[node, Callable[..., Any]] = {}
 
-    def __call__(self, fn: Callable[..., Any], router: Callable[..., Any] | None = None, *, name: str | None = None) -> node:
+    def __call__(self, fn: Callable[..., Any], *, name: str | None = None) -> node:
         found = self._by_fn.get(fn)
         if found is not None:
             if name is not None and name != found.name:
-                raise PeriscopeError(f"node {found.name!r} is already registered and cannot be renamed to {name!r}")
-            if router is not None:
-                found.router = router
+                raise PeriscopeError(
+                    f"node {found.name!r} is already registered and cannot be renamed to {name!r}"
+                )
             return found
         node_name = fn.__name__ if name is None else name
         if not isinstance(node_name, str) or node_name == "":
@@ -172,7 +219,7 @@ class graph:
             raise PeriscopeError(
                 f"duplicate node {node_name!r} — this graph already has a node with that name"
             )
-        created = node(self, node_name, fn, router)
+        created = node(self, node_name, fn)
         self._nodes.append(created)
         self._by_name[node_name] = created
         self._by_fn[fn] = created
@@ -200,10 +247,29 @@ class graph:
         except KeyError:
             raise PeriscopeError(f"unknown node {name!r}") from None
 
+    def _resolve(self, other: object) -> Any:
+        """Turn a chain operand into END, an existing node, or a newly registered one."""
+        if other is END:
+            return END
+        if isinstance(other, node):
+            return other
+        if isinstance(other, str):
+            raise TypeError(
+                f"string {other!r} is not a destination. "
+                'Use route(router, {"pass": dest}).'
+            )
+        if callable(other):
+            return self(other)
+        raise TypeError(f"expected a node, END, or function, got {other!r}")
+
     def _add(self, source: Any, target: Any, label: str | None) -> None:
         for endpoint in (source, target):
             if isinstance(endpoint, node) and endpoint.graph is not self:
                 raise PeriscopeError("Cannot link nodes that do not belong to the same graph")
+        key = (id(source), id(target), label)
+        if key in self._seen:
+            return
+        self._seen.add(key)
         self._edges.append((source, target, label))
 
     def compile(self, **kwargs: Any) -> Any:
@@ -220,16 +286,16 @@ class graph:
             else:
                 conditional.setdefault(source, []).append((target, label))
         for source, edges in conditional.items():
-            if source.router is None:
+            router = self._routers.get(source)
+            if router is None:
                 labels = [text for _, text in edges]
                 raise PeriscopeError(
                     f"node {source.name!r} has conditional edges {labels} but no router. "
-                    "Pass it as g(fn, router) or `node >> router`; "
-                    "the router returns one of those labels."
+                    'Write node >> route(router, {"pass": dest}).'
                 )
             built.add_conditional_edges(
                 _lg(source),
-                source.router,
+                router,
                 {text: _lg(target) for target, text in edges},
             )
         checkpointer = kwargs.pop("checkpointer", self.checkpointer)
@@ -246,4 +312,5 @@ __all__ = [
     "PeriscopeError",
     "graph",
     "node",
+    "route",
 ]

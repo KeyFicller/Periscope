@@ -21,6 +21,7 @@ from periscope import (
     GP_finish,
     PeriscopeError,
     graph,
+    route,
 )
 
 
@@ -31,6 +32,11 @@ class Count(TypedDict):
 class Job(TypedDict):
     tries: int
     need: int
+    log: list[str]
+
+
+class Route(TypedDict):
+    route: str
     log: list[str]
 
 
@@ -56,9 +62,31 @@ def plan(state: Job) -> dict:
 
 def _review_loop() -> graph:
     g = graph(Job)
-    START >> g(act) >> g(review, router) >> "pass" >> END
-    g(review) >> "fail" >> g(act)
+    START >> g(act) >> g(review) >> route(router, {"pass": END, "fail": g(act)})
     return g
+
+
+def _route_graph() -> tuple[graph, dict]:
+    """Small conditional graph. Returns the graph and the node functions."""
+
+    def choose(state: Route) -> dict:
+        return {}
+
+    def pick(state: Route) -> str:
+        return state["route"]
+
+    def branch_a(state: Route) -> dict:
+        return {"log": state["log"] + ["A"]}
+
+    def branch_b(state: Route) -> dict:
+        return {"log": state["log"] + ["B"]}
+
+    def tail(state: Route) -> dict:
+        return {"log": state["log"] + ["C"]}
+
+    g = graph(Route)
+    nodes = {"choose": choose, "pick": pick, "A": branch_a, "B": branch_b, "C": tail}
+    return g, nodes
 
 
 def test_linear_chain_runs_end_to_end():
@@ -108,12 +136,12 @@ def test_dangling_label_and_link_raise():
     def right(state: Count) -> dict:
         return state
 
-    g(left) >> "yes"
-    g(right) >> "later"
+    g(left) >> route(lambda state: "yes", {})
+    g(right) >> route(lambda state: "later", {})
     with pytest.raises(DanglingChainError) as caught:
         g.compile()
     message = str(caught.value)
-    assert all(piece in message for piece in ("left", "yes", "right", "later"))
+    assert "left" in message and "right" in message
 
 
 def test_duplicate_and_unknown_nodes():
@@ -138,8 +166,7 @@ def test_unknown_route_raises():
     def bad(_state: Job) -> str:
         return "maybe"
 
-    START >> g(step, bad) >> "pass" >> END
-    g(step) >> "fail" >> g(step)
+    START >> g(step) >> route(bad, {"pass": END, "fail": g(step)})
     with pytest.raises(KeyError, match="maybe"):
         g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
@@ -161,8 +188,7 @@ def test_graph_level_props_applied():
 
 def test_matches_handwritten_state_graph():
     g = graph(Job)
-    START >> g(plan) >> g(act) >> g(review, router) >> "pass" >> END
-    g(review) >> "fail" >> g(act)
+    START >> g(plan) >> g(act) >> g(review) >> route(router, {"pass": END, "fail": g(act)})
     manual = StateGraph(Job)
     manual.add_node("plan", plan)
     manual.add_node("act", act)
@@ -196,26 +222,73 @@ def test_multiline_create_chain_stays_one_statement():
 
 
 def test_duplicate_property_in_one_chain_raises():
-    g = graph(Count)
-    source = g(inc, name="src")
-    sink = g(lambda state: state, name="dst")
-    with pytest.raises(PeriscopeError, match="duplicate label"):
-        source >> "yes" >> "no" >> sink
+    g, nodes = _route_graph()
+    source = g(nodes["choose"])
+    with pytest.raises(PeriscopeError, match="another map"):
+        source >> route(nodes["pick"], {"pass": g(nodes["A"])}) >> route(nodes["pick"], {"pass": g(nodes["C"])})
 
 
 def test_conditional_without_router_raises():
     g = graph(Job)
     step = g(act, name="step")
-    START >> step >> "pass" >> END
-    step >> "fail" >> step
     with pytest.raises(PeriscopeError, match="router"):
-        g.compile()
+        START >> step >> {"pass": END, "fail": step}
 
 
 def test_unnamed_node_raises_on_compile():
     g = graph(Count)
     with pytest.raises(PeriscopeError, match="name"):
         g(inc, name="")
+
+
+def test_broadcast_continues_each_branch():
+    g, nodes = _route_graph()
+    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": g(nodes["A"]), "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+    app = g.compile()
+    assert app.invoke({"route": "pass", "log": []})["log"] == ["A", "C"]
+    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+
+
+def test_broadcast_skips_end_and_rejects_all_end():
+    g, nodes = _route_graph()
+    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": END, "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+    app = g.compile()
+    assert app.invoke({"route": "pass", "log": []})["log"] == []
+    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+
+    g2, nodes2 = _route_graph()
+    with pytest.raises(PeriscopeError, match="END"):
+        g2(nodes2["choose"]) >> route(nodes2["pick"], {"pass": END, "fail": END}) >> g2(nodes2["C"])
+
+
+def test_broadcast_dedupes_shared_branch_node():
+    g, nodes = _route_graph()
+    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": g(nodes["B"]), "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+    app = g.compile()
+    assert app.invoke({"route": "pass", "log": []})["log"] == ["B", "C"]
+    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+    edges = {(edge.source, edge.target, edge.conditional) for edge in app.get_graph().edges}
+    assert sum(1 for src, dst, conditional in edges if src == "branch_b" and dst == "tail" and not conditional) == 1
+
+
+def test_dict_value_function_is_registered_and_plain_call_is_a_node():
+    g, nodes = _route_graph()
+
+    def leaf(state: Route) -> dict:
+        return {"log": state["log"] + ["leaf"]}
+
+    choose = g(nodes["choose"])
+    START >> choose >> route(nodes["pick"], {"pass": END, "fail": leaf}) >> END
+    assert g.access("leaf").fn is leaf
+
+    def downstream(state: Route) -> dict:
+        return state
+
+    start = g(nodes["A"])
+    linked = start >> downstream
+    assert linked.name == "downstream"
+    assert g.access("downstream").fn is downstream
+    assert choose is not linked
 
 
 def test_example_plan_act_review():
