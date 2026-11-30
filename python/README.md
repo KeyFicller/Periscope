@@ -30,7 +30,7 @@ app = g.compile()  # langgraph CompiledStateGraph
 
 `GP_checkpointer(saver)` is forwarded to `compile`. `GP_entry(node)` is `START >> node`; `GP_finish(node)` is `node >> END`. Other `compile(...)` keywords (`interrupt_before`, …) pass through.
 
-A label before the destination (`_name("pass")` or `label("pass")`) compiles to `add_conditional_edges`. LangGraph runs `NP_action`, then `NP_router(state) -> label` on the updated state. Any other return raises `PeriscopeError`. A conditional node with no `NP_router` fails at `compile()`. `START` / `END` are `__start__` / `__end__`.
+A label before the destination (`_name("pass")` or `label("pass")`) compiles to `add_conditional_edges`. LangGraph runs `NP_action`, then `NP_router(state) -> label` on the updated state. A label LangGraph does not know is raised by LangGraph itself. A conditional node with no `NP_router` fails at `compile()`. `START` / `END` are `__start__` / `__end__`.
 
 `node(g) >> _name >> NP_action >> NP_router` is one statement, including a parenthesized chain split across lines. The next statement links, so a later `_name` is a route label, not a rename. A second `_name` in the create statement, or `_name` plus `label` on one edge, raises `PeriscopeError`. So do a duplicate node name, `g.access("missing")`, and a link across two graphs. A `>>` that stops on a label with no destination raises `DanglingChainError` and lists every open chain.
 

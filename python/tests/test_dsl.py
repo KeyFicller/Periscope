@@ -143,7 +143,7 @@ def test_unknown_route_raises():
     START >> step
     step >> _name("pass") >> END
     step >> _name("fail") >> step
-    with pytest.raises(PeriscopeError, match="maybe"):
+    with pytest.raises(KeyError, match="maybe"):
         g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
 
