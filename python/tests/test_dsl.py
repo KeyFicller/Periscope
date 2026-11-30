@@ -13,29 +13,9 @@ from langgraph.graph import START as LG_START
 from langgraph.graph import StateGraph
 
 from periscope import (
-    END,
-    START,
-    DuplicateNodeError,
-    DuplicatePropertyError,
-    GP_checkpointer,
-    GP_entry,
-    GP_finish,
-    GP_flowchart_direction,
-    GP_state,
-    GP_type,
-    GraphMismatchError,
-    LP_style,
-    NP_action,
-    NP_router,
-    NP_shape,
-    PeriscopeError,
-    UnknownNodeError,
-    UnknownRouteError,
-    _class,
-    _name,
-    graph,
-    label,
-    node,
+    END, START, DuplicateNodeError, DuplicatePropertyError, GP_checkpointer, GP_entry, GP_finish,
+    GP_flowchart_direction, GP_state, GP_type, GraphMismatchError, LP_style, NP_action, NP_router,
+    NP_shape, PeriscopeError, UnknownNodeError, UnknownRouteError, _class, _name, graph, label, node,
 )
 
 
@@ -74,11 +54,7 @@ def _review_loop() -> graph:
     g >> GP_state(Job)
     act_n = node(g) >> _name("act") >> NP_action(act)
     review_n = (
-        node(g)
-        >> _name("review")
-        >> NP_shape.k_diamond
-        >> NP_action(review)
-        >> NP_router(router)
+        node(g) >> _name("review") >> NP_shape.k_diamond >> NP_action(review) >> NP_router(router)
     )
     START >> act_n >> review_n
     review_n >> _name("fail") >> LP_style.k_dashed >> LP_style.k_arrow_mask >> act_n
@@ -93,20 +69,15 @@ def test_linear_chain_runs_end_to_end():
     second = node(g) >> _name("b") >> NP_shape.k_rectangle >> NP_action(inc)
     third = node(g) >> _name("c") >> NP_shape.k_parallelogram >> NP_action(inc)
     START >> first >> second >> third >> END
-
     app = g.compile()
     assert app.invoke({"n": 0}) == {"n": 3}
-    seen = [next(iter(chunk)) for chunk in app.stream({"n": 0}, stream_mode="updates")]
-    assert seen == ["a", "b", "c"]
+    assert [next(iter(chunk)) for chunk in app.stream({"n": 0}, stream_mode="updates")] == ["a", "b", "c"]
 
 
 def test_conditional_label_routes_both_branches_and_loops():
     app = _review_loop().compile()
-
     once = app.invoke({"tries": 0, "need": 1, "log": []})
-    assert once["tries"] == 1
-    assert once["log"] == ["act", "review"]
-
+    assert (once["tries"], once["log"]) == (1, ["act", "review"])
     looped = app.invoke({"tries": 0, "need": 3, "log": []})
     assert looped["tries"] == 3
     assert looped["log"] == ["act", "review", "act", "review", "act", "review"]
@@ -117,13 +88,10 @@ def test_start_and_end_in_chains():
     g >> GP_state(Count)
     only = node(g) >> _name("only") >> NP_action(inc)
     START >> only >> END
-
     app = g.compile()
     assert app.invoke({"n": 1}) == {"n": 2}
-    edges = {(e.source, e.target) for e in app.get_graph().edges}
-    assert (LG_START, "only") in edges
-    assert ("only", LG_END) in edges
-
+    edges = {(edge.source, edge.target) for edge in app.get_graph().edges}
+    assert {(LG_START, "only"), ("only", LG_END)} <= edges
     with pytest.raises(PeriscopeError, match="END"):
         END >> only
 
@@ -135,15 +103,11 @@ def test_dangling_label_and_link_raise():
     right = node(g) >> _name("right") >> NP_action(inc)
     left >> _name("yes")
     right >> LP_style.k_dashed
-
     with pytest.raises(Exception) as caught:
         g.compile()
     message = str(caught.value)
     assert type(caught.value).__name__ == "DanglingChainError"
-    assert "left" in message
-    assert "yes" in message
-    assert "right" in message
-    assert "LP_style" in message
+    assert all(piece in message for piece in ("left", "yes", "right", "LP_style"))
 
 
 def test_duplicate_and_unknown_nodes():
@@ -152,37 +116,27 @@ def test_duplicate_and_unknown_nodes():
     node(g) >> _name("a") >> NP_action(inc)
     with pytest.raises(DuplicateNodeError, match="a"):
         node(g) >> _name("a") >> NP_action(inc)
-
     with pytest.raises(UnknownNodeError, match="missing"):
         g.access("missing")
-
     bare = node(g) >> _name("bare") >> NP_action(inc)
     with pytest.raises(TypeError, match="_name"):
         bare >> "no-such-node"
-
     other = graph()
     other >> GP_state(Count)
     foreign = node(other) >> _name("foreign") >> NP_action(inc)
-    home = g.access("a")
     with pytest.raises(GraphMismatchError, match="same graph"):
-        home >> foreign
+        g.access("a") >> foreign
 
 
 def test_unknown_route_raises():
     g = graph()
     g >> GP_state(Job)
-
-    def bad_router(_state: Job) -> str:
-        return "maybe"
-
-    step = node(g) >> _name("step") >> NP_action(act) >> NP_router(bad_router)
+    step = node(g) >> _name("step") >> NP_action(act) >> NP_router(lambda _state: "maybe")
     START >> step
     step >> _name("pass") >> END
     step >> _name("fail") >> step
-
-    app = g.compile()
     with pytest.raises(UnknownRouteError, match="maybe"):
-        app.invoke({"tries": 0, "need": 1, "log": []})
+        g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
 
 def test_graph_level_props_applied():
@@ -193,16 +147,13 @@ def test_graph_level_props_applied():
     saver = MemorySaver()
     g >> GP_state(Count) >> GP_checkpointer(saver) >> GP_entry(first) >> GP_finish(second)
     g >> _name("counter") >> GP_type.k_flowchart >> GP_flowchart_direction.k_left_to_right
-
     assert g.name == "counter"
     assert g.metadata["GP_type"] is GP_type.k_flowchart
     assert g.metadata["GP_flowchart_direction"] is GP_flowchart_direction.k_left_to_right
-
     app = g.compile(interrupt_before=["b"])
     assert app.checkpointer is saver
     config = {"configurable": {"thread_id": "counter"}}
-    paused = app.invoke({"n": 0}, config)
-    assert paused == {"n": 1}
+    assert app.invoke({"n": 0}, config) == {"n": 1}
     assert app.get_state(config).next == ("b",)
     assert app.invoke(None, config) == {"n": 2}
 
@@ -216,8 +167,6 @@ def test_matches_handwritten_state_graph():
     START >> plan_n >> act_n >> review_n
     review_n >> _name("pass") >> END
     review_n >> _name("fail") >> act_n
-    dsl_app = g.compile()
-
     manual = StateGraph(Job)
     manual.add_node("plan", plan)
     manual.add_node("act", act)
@@ -226,15 +175,12 @@ def test_matches_handwritten_state_graph():
     manual.add_edge("plan", "act")
     manual.add_edge("act", "review")
     manual.add_conditional_edges("review", router, {"pass": LG_END, "fail": "act"})
-    manual_app = manual.compile()
-
     initial = {"tries": 0, "need": 2, "log": []}
-    assert dsl_app.invoke(dict(initial)) == manual_app.invoke(dict(initial))
+    assert g.compile().invoke(dict(initial)) == manual.compile().invoke(dict(initial))
 
 
 def test_compiled_get_graph_edges_match_dsl():
-    app = _review_loop().compile()
-    edges = {(edge.source, edge.target, edge.conditional, edge.data) for edge in app.get_graph().edges}
+    edges = {(edge.source, edge.target, edge.conditional, edge.data) for edge in _review_loop().compile().get_graph().edges}
     assert edges == {
         (LG_START, "act", False, None),
         ("act", "review", False, None),
@@ -260,7 +206,6 @@ def test_duplicate_property_in_one_chain_raises():
     g = graph()
     with pytest.raises(DuplicatePropertyError, match="OP_name"):
         node(g) >> _name("a") >> _name("b")
-
     g >> GP_state(Count)
     source = node(g) >> _name("src") >> NP_action(inc)
     sink = node(g) >> _name("dst") >> NP_action(inc)
