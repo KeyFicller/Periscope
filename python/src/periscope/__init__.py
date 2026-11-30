@@ -1,4 +1,4 @@
-"""Periscope DSL for LangGraph. Same `>>` spelling as the C++ Mermaid library."""
+"""Periscope DSL for LangGraph: the executable subset of the C++ >> spelling."""
 
 from periscope.dsl import *  # noqa: F403
 from periscope.dsl import __all__

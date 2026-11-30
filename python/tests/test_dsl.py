@@ -13,9 +13,20 @@ from langgraph.graph import START as LG_START
 from langgraph.graph import StateGraph
 
 from periscope import (
-    END, START, DuplicateNodeError, DuplicatePropertyError, GP_checkpointer, GP_entry, GP_finish,
-    GP_flowchart_direction, GP_state, GP_type, GraphMismatchError, LP_style, NP_action, NP_router,
-    NP_shape, PeriscopeError, UnknownNodeError, UnknownRouteError, _class, _name, graph, label, node,
+    END,
+    START,
+    DanglingChainError,
+    GP_checkpointer,
+    GP_entry,
+    GP_finish,
+    GP_state,
+    NP_action,
+    NP_router,
+    PeriscopeError,
+    _name,
+    graph,
+    label,
+    node,
 )
 
 
@@ -53,11 +64,9 @@ def _review_loop() -> graph:
     g = graph()
     g >> GP_state(Job)
     act_n = node(g) >> _name("act") >> NP_action(act)
-    review_n = (
-        node(g) >> _name("review") >> NP_shape.k_diamond >> NP_action(review) >> NP_router(router)
-    )
+    review_n = node(g) >> _name("review") >> NP_action(review) >> NP_router(router)
     START >> act_n >> review_n
-    review_n >> _name("fail") >> LP_style.k_dashed >> LP_style.k_arrow_mask >> act_n
+    review_n >> _name("fail") >> act_n
     review_n >> label("pass") >> END
     return g
 
@@ -65,9 +74,9 @@ def _review_loop() -> graph:
 def test_linear_chain_runs_end_to_end():
     g = graph()
     g >> GP_state(Count)
-    first = node(g) >> _name("a") >> NP_shape.k_rectangle >> _class("Start") >> NP_action(inc)
-    second = node(g) >> _name("b") >> NP_shape.k_rectangle >> NP_action(inc)
-    third = node(g) >> _name("c") >> NP_shape.k_parallelogram >> NP_action(inc)
+    first = node(g) >> _name("a") >> NP_action(inc)
+    second = node(g) >> _name("b") >> NP_action(inc)
+    third = node(g) >> _name("c") >> NP_action(inc)
     START >> first >> second >> third >> END
     app = g.compile()
     assert app.invoke({"n": 0}) == {"n": 3}
@@ -102,21 +111,20 @@ def test_dangling_label_and_link_raise():
     left = node(g) >> _name("left") >> NP_action(inc)
     right = node(g) >> _name("right") >> NP_action(inc)
     left >> _name("yes")
-    right >> LP_style.k_dashed
-    with pytest.raises(Exception) as caught:
+    right >> label("later")
+    with pytest.raises(DanglingChainError) as caught:
         g.compile()
     message = str(caught.value)
-    assert type(caught.value).__name__ == "DanglingChainError"
-    assert all(piece in message for piece in ("left", "yes", "right", "LP_style"))
+    assert all(piece in message for piece in ("left", "yes", "right", "later"))
 
 
 def test_duplicate_and_unknown_nodes():
     g = graph()
     g >> GP_state(Count)
     node(g) >> _name("a") >> NP_action(inc)
-    with pytest.raises(DuplicateNodeError, match="a"):
+    with pytest.raises(PeriscopeError, match="duplicate node 'a'"):
         node(g) >> _name("a") >> NP_action(inc)
-    with pytest.raises(UnknownNodeError, match="missing"):
+    with pytest.raises(PeriscopeError, match="missing"):
         g.access("missing")
     bare = node(g) >> _name("bare") >> NP_action(inc)
     with pytest.raises(TypeError, match="_name"):
@@ -124,7 +132,7 @@ def test_duplicate_and_unknown_nodes():
     other = graph()
     other >> GP_state(Count)
     foreign = node(other) >> _name("foreign") >> NP_action(inc)
-    with pytest.raises(GraphMismatchError, match="same graph"):
+    with pytest.raises(PeriscopeError, match="same graph"):
         g.access("a") >> foreign
 
 
@@ -135,7 +143,7 @@ def test_unknown_route_raises():
     START >> step
     step >> _name("pass") >> END
     step >> _name("fail") >> step
-    with pytest.raises(UnknownRouteError, match="maybe"):
+    with pytest.raises(PeriscopeError, match="maybe"):
         g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
 
@@ -146,10 +154,6 @@ def test_graph_level_props_applied():
     first >> second
     saver = MemorySaver()
     g >> GP_state(Count) >> GP_checkpointer(saver) >> GP_entry(first) >> GP_finish(second)
-    g >> _name("counter") >> GP_type.k_flowchart >> GP_flowchart_direction.k_left_to_right
-    assert g.name == "counter"
-    assert g.metadata["GP_type"] is GP_type.k_flowchart
-    assert g.metadata["GP_flowchart_direction"] is GP_flowchart_direction.k_left_to_right
     app = g.compile(interrupt_before=["b"])
     assert app.checkpointer is saver
     config = {"configurable": {"thread_id": "counter"}}
@@ -180,7 +184,10 @@ def test_matches_handwritten_state_graph():
 
 
 def test_compiled_get_graph_edges_match_dsl():
-    edges = {(edge.source, edge.target, edge.conditional, edge.data) for edge in _review_loop().compile().get_graph().edges}
+    edges = {
+        (edge.source, edge.target, edge.conditional, edge.data)
+        for edge in _review_loop().compile().get_graph().edges
+    }
     assert edges == {
         (LG_START, "act", False, None),
         ("act", "review", False, None),
@@ -195,7 +202,6 @@ def test_multiline_create_chain_stays_one_statement():
     created = (
         node(g)
         >> _name("a")
-        >> NP_shape.k_diamond
         >> NP_action(inc)
     )
     START >> created >> END
@@ -204,12 +210,12 @@ def test_multiline_create_chain_stays_one_statement():
 
 def test_duplicate_property_in_one_chain_raises():
     g = graph()
-    with pytest.raises(DuplicatePropertyError, match="OP_name"):
+    with pytest.raises(PeriscopeError, match="OP_name"):
         node(g) >> _name("a") >> _name("b")
     g >> GP_state(Count)
     source = node(g) >> _name("src") >> NP_action(inc)
     sink = node(g) >> _name("dst") >> NP_action(inc)
-    with pytest.raises(DuplicatePropertyError, match="OP_name"):
+    with pytest.raises(PeriscopeError, match="OP_name"):
         source >> _name("yes") >> label("no") >> sink
 
 
