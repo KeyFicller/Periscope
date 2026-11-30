@@ -19,14 +19,8 @@ from periscope import (
     GP_checkpointer,
     GP_entry,
     GP_finish,
-    GP_state,
-    NP_action,
-    NP_router,
     PeriscopeError,
-    _name,
     graph,
-    label,
-    node,
 )
 
 
@@ -61,23 +55,24 @@ def plan(state: Job) -> dict:
 
 
 def _review_loop() -> graph:
-    g = graph()
-    g >> GP_state(Job)
-    act_n = node(g) >> _name("act") >> NP_action(act)
-    review_n = node(g) >> _name("review") >> NP_action(review) >> NP_router(router)
-    START >> act_n >> review_n
-    review_n >> _name("fail") >> act_n
-    review_n >> label("pass") >> END
+    g = graph(Job)
+    START >> g(act) >> g(review, router) >> "pass" >> END
+    g(review) >> "fail" >> g(act)
     return g
 
 
 def test_linear_chain_runs_end_to_end():
-    g = graph()
-    g >> GP_state(Count)
-    first = node(g) >> _name("a") >> NP_action(inc)
-    second = node(g) >> _name("b") >> NP_action(inc)
-    third = node(g) >> _name("c") >> NP_action(inc)
-    START >> first >> second >> third >> END
+    def a(state: Count) -> dict:
+        return {"n": state["n"] + 1}
+
+    def b(state: Count) -> dict:
+        return {"n": state["n"] + 1}
+
+    def c(state: Count) -> dict:
+        return {"n": state["n"] + 1}
+
+    g = graph(Count)
+    START >> g(a) >> g(b) >> g(c) >> END
     app = g.compile()
     assert app.invoke({"n": 0}) == {"n": 3}
     assert [next(iter(chunk)) for chunk in app.stream({"n": 0}, stream_mode="updates")] == ["a", "b", "c"]
@@ -93,9 +88,8 @@ def test_conditional_label_routes_both_branches_and_loops():
 
 
 def test_start_and_end_in_chains():
-    g = graph()
-    g >> GP_state(Count)
-    only = node(g) >> _name("only") >> NP_action(inc)
+    g = graph(Count)
+    only = g(inc, name="only")
     START >> only >> END
     app = g.compile()
     assert app.invoke({"n": 1}) == {"n": 2}
@@ -106,12 +100,16 @@ def test_start_and_end_in_chains():
 
 
 def test_dangling_label_and_link_raise():
-    g = graph()
-    g >> GP_state(Count)
-    left = node(g) >> _name("left") >> NP_action(inc)
-    right = node(g) >> _name("right") >> NP_action(inc)
-    left >> _name("yes")
-    right >> label("later")
+    g = graph(Count)
+
+    def left(state: Count) -> dict:
+        return state
+
+    def right(state: Count) -> dict:
+        return state
+
+    g(left) >> "yes"
+    g(right) >> "later"
     with pytest.raises(DanglingChainError) as caught:
         g.compile()
     message = str(caught.value)
@@ -119,41 +117,40 @@ def test_dangling_label_and_link_raise():
 
 
 def test_duplicate_and_unknown_nodes():
-    g = graph()
-    g >> GP_state(Count)
-    node(g) >> _name("a") >> NP_action(inc)
+    g = graph(Count)
+    g(inc, name="a")
     with pytest.raises(PeriscopeError, match="duplicate node 'a'"):
-        node(g) >> _name("a") >> NP_action(inc)
+        g(lambda state: state, name="a")
     with pytest.raises(PeriscopeError, match="missing"):
         g.access("missing")
-    bare = node(g) >> _name("bare") >> NP_action(inc)
-    with pytest.raises(TypeError, match="_name"):
-        bare >> "no-such-node"
-    other = graph()
-    other >> GP_state(Count)
-    foreign = node(other) >> _name("foreign") >> NP_action(inc)
+    other = graph(Count)
+    foreign = other(lambda state: state, name="foreign")
     with pytest.raises(PeriscopeError, match="same graph"):
         g.access("a") >> foreign
 
 
 def test_unknown_route_raises():
-    g = graph()
-    g >> GP_state(Job)
-    step = node(g) >> _name("step") >> NP_action(act) >> NP_router(lambda _state: "maybe")
-    START >> step
-    step >> _name("pass") >> END
-    step >> _name("fail") >> step
+    g = graph(Job)
+
+    def step(state: Job) -> dict:
+        return act(state)
+
+    def bad(_state: Job) -> str:
+        return "maybe"
+
+    START >> g(step, bad) >> "pass" >> END
+    g(step) >> "fail" >> g(step)
     with pytest.raises(KeyError, match="maybe"):
         g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
 
 def test_graph_level_props_applied():
-    g = graph()
-    first = node(g) >> _name("a") >> NP_action(inc)
-    second = node(g) >> _name("b") >> NP_action(inc)
+    g = graph(Count)
+    first = g(lambda state: {"n": state["n"] + 1}, name="a")
+    second = g(lambda state: {"n": state["n"] + 1}, name="b")
     first >> second
     saver = MemorySaver()
-    g >> GP_state(Count) >> GP_checkpointer(saver) >> GP_entry(first) >> GP_finish(second)
+    g >> GP_checkpointer(saver) >> GP_entry(first) >> GP_finish(second)
     app = g.compile(interrupt_before=["b"])
     assert app.checkpointer is saver
     config = {"configurable": {"thread_id": "counter"}}
@@ -163,14 +160,9 @@ def test_graph_level_props_applied():
 
 
 def test_matches_handwritten_state_graph():
-    g = graph()
-    g >> GP_state(Job)
-    plan_n = node(g) >> _name("plan") >> NP_action(plan)
-    act_n = node(g) >> _name("act") >> NP_action(act)
-    review_n = node(g) >> _name("review") >> NP_action(review) >> NP_router(router)
-    START >> plan_n >> act_n >> review_n
-    review_n >> _name("pass") >> END
-    review_n >> _name("fail") >> act_n
+    g = graph(Job)
+    START >> g(plan) >> g(act) >> g(review, router) >> "pass" >> END
+    g(review) >> "fail" >> g(act)
     manual = StateGraph(Job)
     manual.add_node("plan", plan)
     manual.add_node("act", act)
@@ -197,45 +189,33 @@ def test_compiled_get_graph_edges_match_dsl():
 
 
 def test_multiline_create_chain_stays_one_statement():
-    g = graph()
-    g >> GP_state(Count)
-    created = (
-        node(g)
-        >> _name("a")
-        >> NP_action(inc)
-    )
-    START >> created >> END
-    assert g.compile().invoke({"n": 4}) == {"n": 5}
+    g = graph(Count)
+    registered = g(inc)
+    assert registered.name == "inc"
+    assert g(inc) is registered
 
 
 def test_duplicate_property_in_one_chain_raises():
-    g = graph()
-    with pytest.raises(PeriscopeError, match="OP_name"):
-        node(g) >> _name("a") >> _name("b")
-    g >> GP_state(Count)
-    source = node(g) >> _name("src") >> NP_action(inc)
-    sink = node(g) >> _name("dst") >> NP_action(inc)
-    with pytest.raises(PeriscopeError, match="OP_name"):
-        source >> _name("yes") >> label("no") >> sink
+    g = graph(Count)
+    source = g(inc, name="src")
+    sink = g(lambda state: state, name="dst")
+    with pytest.raises(PeriscopeError, match="duplicate label"):
+        source >> "yes" >> "no" >> sink
 
 
 def test_conditional_without_router_raises():
-    g = graph()
-    g >> GP_state(Job)
-    step = node(g) >> _name("step") >> NP_action(act)
-    START >> step
-    step >> _name("pass") >> END
-    step >> _name("fail") >> step
-    with pytest.raises(PeriscopeError, match="NP_router"):
+    g = graph(Job)
+    step = g(act, name="step")
+    START >> step >> "pass" >> END
+    step >> "fail" >> step
+    with pytest.raises(PeriscopeError, match="router"):
         g.compile()
 
 
 def test_unnamed_node_raises_on_compile():
-    g = graph()
-    g >> GP_state(Count)
-    node(g)
-    with pytest.raises(PeriscopeError, match="_name"):
-        g.compile()
+    g = graph(Count)
+    with pytest.raises(PeriscopeError, match="name"):
+        g(inc, name="")
 
 
 def test_example_plan_act_review():
