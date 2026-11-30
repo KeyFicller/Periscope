@@ -22,7 +22,7 @@ from periscope import (
     GP_finish,
     PeriscopeError,
     graph,
-    route,
+    router,
 )
 
 
@@ -41,6 +41,17 @@ class Route(TypedDict):
     log: list[str]
 
 
+class Joined(TypedDict):
+    b: int
+    c: int
+    c2: int
+    d: int
+
+
+class Fan(TypedDict):
+    log: Annotated[list[str], operator.add]
+
+
 def inc(state: Count) -> dict:
     return {"n": state["n"] + 1}
 
@@ -53,41 +64,25 @@ def review(state: Job) -> dict:
     return {"log": state["log"] + ["review"]}
 
 
-def router(state: Job) -> str:
-    return "pass" if state["tries"] >= state["need"] else "fail"
-
-
 def plan(state: Job) -> dict:
     return {"log": state["log"] + ["plan"]}
 
 
 def _review_loop() -> graph:
     g = graph(Job)
-    START >> g(act) >> g(review) >> route(router, {"pass": END, "fail": g(act)})
+    act_n = g(act)
+    review_n = g(review)
+
+    @router
+    def judge(state: Job):
+        return END if state["tries"] >= state["need"] else act_n
+
+    START >> act_n >> review_n >> judge >> [END, act_n]
     return g
 
 
-def _route_graph() -> tuple[graph, dict]:
-    """Small conditional graph. Returns the graph and the node functions."""
-
-    def choose(state: Route) -> dict:
-        return {}
-
-    def pick(state: Route) -> str:
-        return state["route"]
-
-    def branch_a(state: Route) -> dict:
-        return {"log": state["log"] + ["A"]}
-
-    def branch_b(state: Route) -> dict:
-        return {"log": state["log"] + ["B"]}
-
-    def tail(state: Route) -> dict:
-        return {"log": state["log"] + ["C"]}
-
-    g = graph(Route)
-    nodes = {"choose": choose, "pick": pick, "A": branch_a, "B": branch_b, "C": tail}
-    return g, nodes
+def _edges(app):
+    return {(edge.source, edge.target, edge.conditional, edge.data) for edge in app.get_graph().edges}
 
 
 def test_linear_chain_runs_end_to_end():
@@ -107,7 +102,7 @@ def test_linear_chain_runs_end_to_end():
     assert [next(iter(chunk)) for chunk in app.stream({"n": 0}, stream_mode="updates")] == ["a", "b", "c"]
 
 
-def test_conditional_label_routes_both_branches_and_loops():
+def test_conditional_routes_both_branches_and_loops():
     app = _review_loop().compile()
     once = app.invoke({"tries": 0, "need": 1, "log": []})
     assert (once["tries"], once["log"]) == (1, ["act", "review"])
@@ -128,7 +123,7 @@ def test_start_and_end_in_chains():
         END >> only
 
 
-def test_dangling_label_and_link_raise():
+def test_dangling_router_raises_on_compile():
     g = graph(Count)
 
     def left(state: Count) -> dict:
@@ -137,8 +132,16 @@ def test_dangling_label_and_link_raise():
     def right(state: Count) -> dict:
         return state
 
-    g(left) >> route(lambda state: "yes", {})
-    g(right) >> route(lambda state: "later", {})
+    @router
+    def r_left(_state: Count):
+        return END
+
+    @router
+    def r_right(_state: Count):
+        return END
+
+    g(left) >> r_left
+    g(right) >> r_right
     with pytest.raises(DanglingChainError) as caught:
         g.compile()
     message = str(caught.value)
@@ -158,17 +161,17 @@ def test_duplicate_and_unknown_nodes():
         g.access("a") >> foreign
 
 
-def test_unknown_route_raises():
+def test_router_return_not_in_list_raises():
     g = graph(Job)
+    step = g(act, name="step")
+    other = g(review, name="other")
 
-    def step(state: Job) -> dict:
-        return act(state)
+    @router
+    def bad(_state: Job):
+        return other
 
-    def bad(_state: Job) -> str:
-        return "maybe"
-
-    START >> g(step) >> route(bad, {"pass": END, "fail": g(step)})
-    with pytest.raises(KeyError, match="maybe"):
+    START >> step >> bad >> [END, step]
+    with pytest.raises(PeriscopeError, match="other"):
         g.compile().invoke({"tries": 0, "need": 1, "log": []})
 
 
@@ -189,7 +192,14 @@ def test_graph_level_props_applied():
 
 def test_matches_handwritten_state_graph():
     g = graph(Job)
-    START >> g(plan) >> g(act) >> g(review) >> route(router, {"pass": END, "fail": g(act)})
+    act_n = g(act)
+    review_n = g(review)
+
+    @router
+    def judge(state: Job):
+        return END if state["tries"] >= state["need"] else act_n
+
+    START >> g(plan) >> act_n >> review_n >> judge >> [END, act_n]
     manual = StateGraph(Job)
     manual.add_node("plan", plan)
     manual.add_node("act", act)
@@ -197,259 +207,446 @@ def test_matches_handwritten_state_graph():
     manual.add_edge(LG_START, "plan")
     manual.add_edge("plan", "act")
     manual.add_edge("act", "review")
-    manual.add_conditional_edges("review", router, {"pass": LG_END, "fail": "act"})
+
+    def manual_judge(state: Job):
+        return LG_END if state["tries"] >= state["need"] else "act"
+
+    manual.add_conditional_edges("review", manual_judge, [LG_END, "act"])
     initial = {"tries": 0, "need": 2, "log": []}
     assert g.compile().invoke(dict(initial)) == manual.compile().invoke(dict(initial))
 
 
 def test_compiled_get_graph_edges_match_dsl():
-    edges = {
-        (edge.source, edge.target, edge.conditional, edge.data)
-        for edge in _review_loop().compile().get_graph().edges
-    }
+    edges = _edges(_review_loop().compile())
     assert edges == {
         (LG_START, "act", False, None),
         ("act", "review", False, None),
-        ("review", "act", True, "fail"),
-        ("review", LG_END, True, "pass"),
+        ("review", "act", True, None),
+        ("review", LG_END, True, None),
     }
 
 
-def test_multiline_create_chain_stays_one_statement():
+def test_g_fn_is_idempotent_and_uses_function_name():
     g = graph(Count)
     registered = g(inc)
     assert registered.name == "inc"
     assert g(inc) is registered
 
 
-def test_duplicate_property_in_one_chain_raises():
-    g, nodes = _route_graph()
-    source = g(nodes["choose"])
-    with pytest.raises(PeriscopeError, match="another map"):
-        source >> route(nodes["pick"], {"pass": g(nodes["A"])}) >> route(nodes["pick"], {"pass": g(nodes["C"])})
+def test_router_after_router_raises():
+    g = graph(Route)
+
+    def step(state: Route) -> dict:
+        return state
+
+    @router
+    def first(state: Route):
+        return END
+
+    @router
+    def second(state: Route):
+        return END
+
+    with pytest.raises(PeriscopeError, match="router"):
+        g(step) >> first >> second
 
 
-def test_conditional_without_router_raises():
+def test_bare_dict_raises():
     g = graph(Job)
     step = g(act, name="step")
     with pytest.raises(PeriscopeError, match="router"):
         START >> step >> {"pass": END, "fail": step}
 
 
-def test_unnamed_node_raises_on_compile():
+def test_router_must_be_followed_by_a_list():
+    g = graph(Job)
+    step = g(act, name="step")
+
+    @router
+    def judge(state: Job):
+        return END
+
+    with pytest.raises(PeriscopeError, match="list"):
+        step >> judge >> END
+
+
+def test_empty_name_raises():
     g = graph(Count)
     with pytest.raises(PeriscopeError, match="name"):
         g(inc, name="")
 
 
-def test_broadcast_continues_each_branch():
-    g, nodes = _route_graph()
-    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": g(nodes["A"]), "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+def test_parallel_join_runs_destination_once_when_branches_differ():
+    def a(state: Joined) -> dict:
+        return {}
+
+    def b(state: Joined) -> dict:
+        return {"b": 1}
+
+    def c(state: Joined) -> dict:
+        return {"c": 1}
+
+    def c2(state: Joined) -> dict:
+        return {"c2": 1}
+
+    def d(state: Joined) -> dict:
+        return {"d": state["d"] + 1}
+
+    g = graph(Joined)
+    START >> g(a) >> [g(b), g(c) >> g(c2)] >> g(d) >> END
     app = g.compile()
-    assert app.invoke({"route": "pass", "log": []})["log"] == ["A", "C"]
-    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+    assert app.invoke({"b": 0, "c": 0, "c2": 0, "d": 0}) == {"b": 1, "c": 1, "c2": 1, "d": 1}
+    assert _edges(app) == {
+        (LG_START, "a", False, None),
+        ("a", "b", False, None),
+        ("a", "c", False, None),
+        ("c", "c2", False, None),
+        ("b", "d", False, None),
+        ("c2", "d", False, None),
+        ("d", LG_END, False, None),
+    }
 
 
-def test_broadcast_skips_end_and_rejects_all_end():
-    g, nodes = _route_graph()
-    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": END, "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+def test_raw_list_on_the_left_joins():
+    def b(state: Joined) -> dict:
+        return {"b": 1}
+
+    def c(state: Joined) -> dict:
+        return {"c": 1}
+
+    def d(state: Joined) -> dict:
+        return {"d": state["d"] + 1}
+
+    g = graph(Joined)
+    left = g(b)
+    right = g(c)
+    dest = g(d)
+    START >> left
+    START >> right
+    [left, right] >> dest >> END
+    assert g.compile().invoke({"b": 0, "c": 0, "c2": 0, "d": 0})["d"] == 1
+
+
+def test_conditional_rejoin_is_any_one_not_a_join():
+    def choose(state: Route) -> dict:
+        return {}
+
+    def branch_b(state: Route) -> dict:
+        return {"log": state["log"] + ["B"]}
+
+    def branch_c(state: Route) -> dict:
+        return {"log": state["log"] + ["C"]}
+
+    def tail(state: Route) -> dict:
+        return {"log": state["log"] + ["D"]}
+
+    g = graph(Route)
+    source = g(choose)
+    left = g(branch_b)
+    right = g(branch_c)
+    dest = g(tail)
+
+    @router
+    def pick(state: Route):
+        return left if state["route"] == "b" else right
+
+    START >> source >> pick >> [left, right] >> dest >> END
     app = g.compile()
-    assert app.invoke({"route": "pass", "log": []})["log"] == []
-    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+    assert app.invoke({"route": "b", "log": []})["log"] == ["B", "D"]
+    assert app.invoke({"route": "c", "log": []})["log"] == ["C", "D"]
+    assert _edges(app) == {
+        (LG_START, "choose", False, None),
+        ("choose", "branch_b", True, None),
+        ("choose", "branch_c", True, None),
+        ("branch_b", "tail", False, None),
+        ("branch_c", "tail", False, None),
+        ("tail", LG_END, False, None),
+    }
 
-    g2, nodes2 = _route_graph()
+
+def test_conditional_end_is_skipped_and_all_end_raises():
+    def choose(state: Route) -> dict:
+        return {}
+
+    def branch_b(state: Route) -> dict:
+        return {"log": state["log"] + ["B"]}
+
+    def tail(state: Route) -> dict:
+        return {"log": state["log"] + ["D"]}
+
+    g = graph(Route)
+    source = g(choose)
+    left = g(branch_b)
+    dest = g(tail)
+
+    @router
+    def pick(state: Route):
+        return END if state["route"] == "end" else left
+
+    START >> source >> pick >> [END, left] >> dest >> END
+    app = g.compile()
+    assert app.invoke({"route": "end", "log": []})["log"] == []
+    assert app.invoke({"route": "b", "log": []})["log"] == ["B", "D"]
+
+    g2 = graph(Route)
+
+    @router
+    def always_end(_state: Route):
+        return END
+
     with pytest.raises(PeriscopeError, match="END"):
-        g2(nodes2["choose"]) >> route(nodes2["pick"], {"pass": END, "fail": END}) >> g2(nodes2["C"])
+        g2(choose) >> always_end >> [END, END] >> g2(tail)
 
 
-def test_broadcast_dedupes_shared_branch_node():
-    g, nodes = _route_graph()
-    START >> g(nodes["choose"]) >> route(nodes["pick"], {"pass": g(nodes["B"]), "fail": g(nodes["B"])}) >> g(nodes["C"]) >> END
+def test_duplicate_conditional_target_adds_one_continuation():
+    def choose(state: Route) -> dict:
+        return {}
+
+    def branch_b(state: Route) -> dict:
+        return {"log": state["log"] + ["B"]}
+
+    def tail(state: Route) -> dict:
+        return {"log": state["log"] + ["D"]}
+
+    g = graph(Route)
+    source = g(choose)
+    left = g(branch_b)
+    dest = g(tail)
+
+    @router
+    def pick(_state: Route):
+        return left
+
+    START >> source >> pick >> [left, left] >> dest >> END
     app = g.compile()
-    assert app.invoke({"route": "pass", "log": []})["log"] == ["B", "C"]
-    assert app.invoke({"route": "fail", "log": []})["log"] == ["B", "C"]
+    assert app.invoke({"route": "x", "log": []})["log"] == ["B", "D"]
     edges = {(edge.source, edge.target, edge.conditional) for edge in app.get_graph().edges}
     assert sum(1 for src, dst, conditional in edges if src == "branch_b" and dst == "tail" and not conditional) == 1
 
 
-def test_dict_value_function_is_registered_and_plain_call_is_a_node():
-    g, nodes = _route_graph()
+def test_list_function_is_registered_and_plain_call_is_a_node():
+    def choose(state: Route) -> dict:
+        return {}
 
     def leaf(state: Route) -> dict:
         return {"log": state["log"] + ["leaf"]}
 
-    choose = g(nodes["choose"])
-    START >> choose >> route(nodes["pick"], {"pass": END, "fail": leaf}) >> END
+    g = graph(Route)
+    source = g(choose)
+
+    @router
+    def pick(state: Route):
+        return END if state["route"] == "end" else g.access("leaf")
+
+    START >> source >> pick >> [END, leaf] >> END
     assert g.access("leaf").fn is leaf
+    assert g.compile().invoke({"route": "go", "log": []})["log"] == ["leaf"]
+
+    g2 = graph(Route)
 
     def downstream(state: Route) -> dict:
-        return state
+        return {"log": state["log"] + ["down"]}
 
-    start = g(nodes["A"])
-    start >> downstream
-    assert g.access("downstream").fn is downstream
-    assert "downstream" not in g._routers
-
-
-class Nest(TypedDict):
-    a: str
-    b: str
-    c: str
-    n: int
-    log: list[str]
+    start = g2(lambda state: {"log": state["log"] + ["A"]}, name="A")
+    START >> start >> downstream >> END
+    assert g2.access("downstream").fn is downstream
+    app = g2.compile()
+    assert app.invoke({"route": "", "log": []})["log"] == ["A", "down"]
+    edges = {(edge.source, edge.target, edge.conditional) for edge in app.get_graph().edges}
+    assert ("A", "downstream", False) in edges
+    assert not any(conditional for _src, _dst, conditional in edges)
 
 
-def _nest_fns() -> dict:
-    def top(state: Nest) -> dict:
-        return {"log": state["log"] + ["top"], "n": state["n"] + 1}
+def test_router_cannot_be_registered_as_a_node():
+    g = graph(Count)
 
-    def mid(state: Nest) -> dict:
-        return {"log": state["log"] + ["mid"], "b": "q" if state["n"] > 1 else state["b"]}
+    @router
+    def judge(_state: Count):
+        return END
 
-    def low(state: Nest) -> dict:
-        return {"log": state["log"] + ["low"]}
-
-    def leaf(state: Nest) -> dict:
-        return {"log": state["log"] + ["leaf"]}
-
-    def side(state: Nest) -> dict:
-        return {"log": state["log"] + ["side"]}
-
-    def other(state: Nest) -> dict:
-        return {"log": state["log"] + ["other"]}
-
-    def sink(state: Nest) -> dict:
-        return {"log": state["log"] + ["sink"]}
-
-    def r1(state: Nest) -> str:
-        return state["a"]
-
-    def r2(state: Nest) -> str:
-        return state["b"]
-
-    def r3(state: Nest) -> str:
-        return state["c"]
-
-    return locals()
+    with pytest.raises(PeriscopeError, match="router"):
+        g(judge)
 
 
-def test_nested_route_value_uses_chain_head():
-    fns = _nest_fns()
-    g = graph(Nest)
-    START >> g(fns["top"]) >> route(fns["r1"], {
-        "x": g(fns["mid"]) >> route(fns["r2"], {"p": g(fns["leaf"]), "q": g(fns["side"])}),
-        "y": g(fns["other"]),
-    })
-    g(fns["leaf"]) >> END
-    g(fns["side"]) >> END
-    g(fns["other"]) >> END
-    app = g.compile()
-    assert app.invoke({"a": "y", "b": "p", "c": "m", "n": 0, "log": []})["log"] == ["top", "other"]
-    assert app.invoke({"a": "x", "b": "p", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "leaf"]
-    assert app.invoke({"a": "x", "b": "q", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "side"]
-    edges = {(e.source, e.target, e.conditional, e.data) for e in app.get_graph().edges}
-    assert ("top", "mid", True, "x") in edges
-    assert ("top", "leaf", True, "x") not in edges
-    assert ("mid", "leaf", True, "p") in edges
-    assert ("mid", "side", True, "q") in edges
-
-
-def test_broadcast_then_branch():
-    fns = _nest_fns()
-    g = graph(Nest)
-    START >> g(fns["top"]) >> route(fns["r1"], {"p": g(fns["mid"]), "q": g(fns["side"])}) >> g(fns["low"]) >> route(
-        fns["r2"], {"m": g(fns["leaf"]), "n": END}
-    )
-    g(fns["leaf"]) >> END
-    app = g.compile()
-    base = {"b": "m", "c": "m", "n": 0, "log": []}
-    assert app.invoke({"a": "p", **base})["log"] == ["top", "mid", "low", "leaf"]
-    assert app.invoke({"a": "q", **base})["log"] == ["top", "side", "low", "leaf"]
-    assert app.invoke({"a": "p", "b": "n", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "low"]
-
-
-def test_nested_loop_back_to_outer_node():
-    fns = _nest_fns()
-    g = graph(Nest)
-    START >> g(fns["top"]) >> route(fns["r1"], {
-        "x": g(fns["mid"]) >> route(fns["r2"], {"p": g(fns["top"]), "q": g(fns["leaf"])}),
-        "y": END,
-    })
-    g(fns["leaf"]) >> END
-    app = g.compile()
-    # n starts at 0. top bumps n to 1 and leaves b as "p", so mid routes back to top.
-    # top then bumps n to 2 and mid rewrites b to "q", so the inner route exits to leaf.
-    final = app.invoke({"a": "x", "b": "p", "c": "m", "n": 0, "log": []})
-    assert final["log"] == ["top", "mid", "top", "mid", "leaf"]
-
-
-def test_nested_end_and_broadcast():
-    class Joined(TypedDict):
-        a: str
-        b: str
-        log: Annotated[list[str], operator.add]
+def test_elementwise_routers_and_nested_targets():
+    class Choice(TypedDict):
+        arm: str
+        side: str
+        log: list[str]
 
     def stamp(name: str):
-        def step(_state) -> dict:
+        def step(state: Choice) -> dict:
+            return {"log": state["log"] + [name]}
+
+        step.__name__ = name
+        return step
+
+    g = graph(Choice)
+    names = ("A", "B", "C", "D", "E", "F", "G")
+    nodes = {name: g(stamp(name)) for name in names}
+
+    @router
+    def r0(state: Choice):
+        return nodes["B"] if state["arm"] == "b" else nodes["C"]
+
+    @router
+    def r1(state: Choice):
+        return nodes["D"] if state["side"] == "d" else nodes["E"]
+
+    @router
+    def r2(state: Choice):
+        return nodes["F"] if state["side"] == "f" else nodes["G"]
+
+    START >> nodes["A"] >> r0 >> [nodes["B"], nodes["C"]] >> [r1, r2] >> [
+        [nodes["D"], nodes["E"]],
+        [nodes["F"], nodes["G"]],
+    ] >> END
+    app = g.compile()
+    runs = {
+        ("b", "d"): ["A", "B", "D"],
+        ("b", "e"): ["A", "B", "E"],
+        ("c", "f"): ["A", "C", "F"],
+        ("c", "g"): ["A", "C", "G"],
+    }
+    for (arm, side), expected in runs.items():
+        assert app.invoke({"arm": arm, "side": side, "log": []})["log"] == expected
+    assert _edges(app) == {
+        (LG_START, "A", False, None),
+        ("A", "B", True, None),
+        ("A", "C", True, None),
+        ("B", "D", True, None),
+        ("B", "E", True, None),
+        ("C", "F", True, None),
+        ("C", "G", True, None),
+        ("D", LG_END, False, None),
+        ("E", LG_END, False, None),
+        ("F", LG_END, False, None),
+        ("G", LG_END, False, None),
+    }
+
+
+def test_nested_parallel_fanout_then_end_is_per_leaf():
+    def stamp(name: str):
+        def step(_state: Fan) -> dict:
             return {"log": [name]}
 
         step.__name__ = name
         return step
 
-    def r1(state) -> str:
-        return state["a"]
-
-    def r2(state) -> str:
-        return state["b"]
-
-    g = graph(Joined)
-    top, mid, low, side, other = (g(stamp(name)) for name in ("top", "mid", "low", "side", "other"))
-    START >> top >> route(r1, {
-        "x": mid >> route(r2, {"p": END, "q": low}) >> side,
-        "y": END,
-    }) >> other >> END
+    g = graph(Fan)
+    nodes = {name: g(stamp(name)) for name in ("A", "B", "C", "D", "E", "F", "G")}
+    START >> nodes["A"] >> [nodes["B"], nodes["C"]] >> [
+        [nodes["D"], nodes["E"]],
+        [nodes["F"], nodes["G"]],
+    ] >> END
     app = g.compile()
-    assert app.invoke({"a": "y", "b": "p", "log": []})["log"] == ["top"]
-    assert app.invoke({"a": "x", "b": "p", "log": []})["log"] == ["top", "mid", "other"]
-    both = app.invoke({"a": "x", "b": "q", "log": []})["log"]
-    assert both[:2] == ["top", "mid"]
-    assert set(both) == {"top", "mid", "low", "side", "other"}
-    assert both.index("low") < both.index("side")
-
-
-def test_deep_nesting_three_levels():
-    fns = _nest_fns()
-    g = graph(Nest)
-    START >> g(fns["top"]) >> route(fns["r1"], {
-        "x": g(fns["mid"]) >> route(fns["r2"], {
-            "p": g(fns["low"]) >> route(fns["r3"], {"m": g(fns["leaf"]), "n": END}),
-            "q": g(fns["side"]),
-        }),
-        "y": g(fns["other"]),
-    })
-    g(fns["leaf"]) >> g(fns["sink"]) >> END
-    g(fns["side"]) >> END
-    g(fns["other"]) >> END
-    app = g.compile()
-    base = {"n": 0, "log": []}
-    assert app.invoke({"a": "y", "b": "p", "c": "m", **base})["log"] == ["top", "other"]
-    assert app.invoke({"a": "x", "b": "q", "c": "m", **base})["log"] == ["top", "mid", "side"]
-    assert app.invoke({"a": "x", "b": "p", "c": "n", **base})["log"] == ["top", "mid", "low"]
-    assert app.invoke({"a": "x", "b": "p", "c": "m", **base})["log"] == ["top", "mid", "low", "leaf", "sink"]
-    edges = {(e.source, e.target, e.conditional, e.data) for e in app.get_graph().edges}
-    assert edges == {
-        (LG_START, "top", False, None),
-        ("top", "mid", True, "x"),
-        ("top", "other", True, "y"),
-        ("mid", "low", True, "p"),
-        ("mid", "side", True, "q"),
-        ("low", "leaf", True, "m"),
-        ("low", LG_END, True, "n"),
-        ("leaf", "sink", False, None),
-        ("sink", LG_END, False, None),
-        ("side", LG_END, False, None),
-        ("other", LG_END, False, None),
+    assert set(app.invoke({"log": []})["log"]) == {"A", "B", "C", "D", "E", "F", "G"}
+    assert _edges(app) == {
+        (LG_START, "A", False, None),
+        ("A", "B", False, None),
+        ("A", "C", False, None),
+        ("B", "D", False, None),
+        ("B", "E", False, None),
+        ("C", "F", False, None),
+        ("C", "G", False, None),
+        ("D", LG_END, False, None),
+        ("E", LG_END, False, None),
+        ("F", LG_END, False, None),
+        ("G", LG_END, False, None),
     }
+
+
+def test_nested_list_joins_a_scalar_node():
+    class Sink(TypedDict):
+        log: Annotated[list[str], operator.add]
+        n: int
+
+    def stamp(name: str):
+        def step(_state: Sink) -> dict:
+            return {"log": [name]}
+
+        step.__name__ = name
+        return step
+
+    def arrive(state: Sink) -> dict:
+        return {"n": state["n"] + 1, "log": ["X"]}
+
+    g = graph(Sink)
+    nodes = {name: g(stamp(name)) for name in ("A", "B", "C", "D", "E", "F", "G")}
+    dest = g(arrive)
+    START >> nodes["A"] >> [nodes["B"], nodes["C"]] >> [
+        [nodes["D"], nodes["E"]],
+        [nodes["F"], nodes["G"]],
+    ] >> dest >> END
+    app = g.compile()
+    final = app.invoke({"log": [], "n": 0})
+    assert final["n"] == 1
+    assert set(final["log"]) == {"A", "B", "C", "D", "E", "F", "G", "X"}
+    edges = _edges(app)
+    for leaf in ("D", "E", "F", "G"):
+        assert (leaf, "arrive", False, None) in edges
+    assert ("arrive", LG_END, False, None) in edges
+
+
+def test_raw_nested_list_end_and_join():
+    class Sink(TypedDict):
+        log: Annotated[list[str], operator.add]
+        n: int
+
+    def stamp(name: str):
+        def step(_state: Sink) -> dict:
+            return {"log": [name]}
+
+        step.__name__ = name
+        return step
+
+    def arrive(state: Sink) -> dict:
+        return {"n": state["n"] + 1}
+
+    g = graph(Sink)
+    nodes = {name: g(stamp(name)) for name in ("D", "E", "F", "G")}
+    dest = g(arrive)
+    [[nodes["D"], nodes["E"]], [nodes["F"], nodes["G"]]] >> dest >> END
+    for leaf in nodes.values():
+        START >> leaf
+    app = g.compile()
+    assert app.invoke({"log": [], "n": 0})["n"] == 1
+    assert {edge.source for edge in app.get_graph().edges if edge.target == "arrive"} == {"D", "E", "F", "G"}
+
+    g2 = graph(Sink)
+    leaves = {name: g2(stamp(name)) for name in ("D", "E", "F", "G")}
+    [[leaves["D"], leaves["E"]], [leaves["F"], leaves["G"]]] >> END
+    for leaf in leaves.values():
+        START >> leaf
+    app2 = g2.compile()
+    assert set(app2.invoke({"log": [], "n": 0})["log"]) == {"D", "E", "F", "G"}
+    assert {(edge.source, edge.target) for edge in app2.get_graph().edges if edge.target == LG_END} == {
+        ("D", LG_END),
+        ("E", LG_END),
+        ("F", LG_END),
+        ("G", LG_END),
+    }
+
+
+def test_flat_list_after_list_is_elementwise():
+    def stamp(name: str):
+        def step(_state: Fan) -> dict:
+            return {"log": [name]}
+
+        step.__name__ = name
+        return step
+
+    g = graph(Fan)
+    nodes = {name: g(stamp(name)) for name in ("A", "B", "C", "D", "E")}
+    START >> nodes["A"] >> [nodes["B"], nodes["C"]] >> [nodes["D"], nodes["E"]] >> END
+    app = g.compile()
+    # Both arms run, so the log is the parallel union, and the edges are paired.
+    assert set(app.invoke({"log": []})["log"]) == {"A", "B", "C", "D", "E"}
+    edges = {(edge.source, edge.target) for edge in app.get_graph().edges}
+    assert ("B", "D") in edges and ("C", "E") in edges
+    assert ("B", "E") not in edges and ("C", "D") not in edges
+    with pytest.raises(PeriscopeError, match="length mismatch"):
+        nodes["A"] >> [nodes["B"], nodes["C"]] >> [nodes["D"]]
 
 
 def test_example_plan_act_review():

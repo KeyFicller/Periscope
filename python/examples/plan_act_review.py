@@ -2,7 +2,7 @@
 
 from typing import TypedDict
 
-from periscope import END, START, graph, route
+from periscope import END, START, graph, router
 
 
 class State(TypedDict):
@@ -30,13 +30,15 @@ def review(state: State) -> dict:
     return {"notes": [*state["notes"], "reviewed"]}
 
 
-def review_router(state: State) -> str:
-    return "pass" if state["attempts"] >= 2 else "fail"
-
-
 def run(initial: State | None = None) -> State:
     g = graph(State)
-    START >> g(plan) >> g(act) >> g(review) >> route(review_router, {"pass": END, "fail": g(act)})
+    act_n = g(act)
+
+    @router
+    def judge(state: State):
+        return END if state["attempts"] >= 2 else act_n
+
+    START >> g(plan) >> act_n >> g(review) >> judge >> [END, act_n]
     if initial is None:
         initial = {"task": "ship the dsl", "plan": "", "draft": "", "notes": [], "attempts": 0}
     return g.compile().invoke(initial)

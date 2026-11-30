@@ -1,6 +1,6 @@
 # Periscope
 
-Periscope 是一套图 DSL，背后有两个后端。设计主线是一条：用 `>>` 把节点连起来；C++ 里写在目标前面的 `"Yes"_name`，在 Python 里是 `route(router, {"Yes": 下游})` 的键。C++20 头文件库负责把这张图渲染成 Mermaid（flowchart、sequence、gantt），因此带有形状、线型、class 和图表枚举。Python 只保留 LangGraph 会执行的部分：`graph(State)` 带上状态，`g(函数)` 注册节点（名字默认是函数名），`a >> b` 连边，条件边把路由函数和分支表写在一起；表后面再写一个节点，会广播到每条还能继续的分支。`compile()` 得到 `StateGraph`，检查点、中断和流式执行仍然交给 LangGraph。两边不改对方的实现。
+Periscope 是一套图 DSL，背后有两个后端。设计主线是一条：用 `>>` 把节点连起来。C++ 里写在目标前面的 `"Yes"_name` 是一条带标签的边；Python 里条件边是 `@router` 返回节点或 `END`，再跟一个列表（`review >> judge >> [END, act]`），并行则是 `A >> [B, C] >> D`。C++20 头文件库负责把这张图渲染成 Mermaid（flowchart、sequence、gantt），因此带有形状、线型、class 和图表枚举。Python 只保留 LangGraph 会执行的部分：`graph(State)` 带上状态，`g(函数)` 注册节点（名字默认是函数名），`a >> b` 连边。`compile()` 得到 `StateGraph`，检查点、中断和流式执行仍然交给 LangGraph。两边不改对方的实现。
 
 C++20 header-only library that builds Mermaid diagrams (flowchart, sequence, gantt) from typed graph objects. The [Python package](python/README.md) compiles the LangGraph-relevant subset of this DSL into a `StateGraph`.
 
@@ -133,15 +133,21 @@ gantt
 The package in [`python/`](python/README.md) is the other backend. Install with `pip install -e python`, then build a graph in the same shape as the flowchart example and call `compile()`:
 
 ```python
-from periscope import END, START, graph, route
+from periscope import END, START, graph, router
 
 g = graph(State)
-START >> g(plan) >> g(act) >> g(review) >> route(review_router, {"pass": END, "fail": g(act)})
+act_n = g(act)
+
+@router
+def judge(state):
+    return END if state["attempts"] >= 2 else act_n
+
+START >> g(plan) >> act_n >> g(review) >> judge >> [END, act_n]
 
 app = g.compile()  # langgraph.graph.state.CompiledStateGraph
 ```
 
-A full plan → act → review loop (pure Python, no model calls) is [`python/examples/plan_act_review.py`](python/examples/plan_act_review.py). `route(router, mapping)` is one conditional edge. A node after it is broadcast onto every branch that is not `END` (`a >> route(r, {"pass": A, "fail": B}) >> C`). A chain used as a map value contributes its first node; edges already built on that chain stay. A bare dict raises, because it has no router. `compile()` raises `DanglingChainError` for an empty `route(router, {})`.
+A full plan → act → review loop (pure Python, no model calls) is [`python/examples/plan_act_review.py`](python/examples/plan_act_review.py). `A >> [B, C] >> D` fans out and then joins, so D runs once. `@router` returns a node or `END`; the list after it is `add_conditional_edges`, and a following node is any-one (not a join). `END` after a nested list is one edge per leaf. A node after that same list joins every leaf. Same-length lists pair elementwise. A bare dict raises. `compile()` raises `DanglingChainError` when a router never receives its list.
 
 Python keeps only the subset LangGraph can run. It does not accept Mermaid-only spellings: `NP_shape`, `_class`, `LP_style` (including arrow flags), `GP_type`, `GP_output_format`, `GP_flowchart_direction`, `GP_sequence_show_number`, `GP_date_format`, or sequence / gantt / classDef / note props.
 
@@ -149,14 +155,15 @@ Python keeps only the subset LangGraph can run. It does not accept Mermaid-only 
 | --- | --- | --- |
 | Graph value | `graph g;` | `g = graph(State)` |
 | Node | `node(g) >> "Start"_name >> …` | `g(fn)` — name defaults to `fn.__name__`, or `g(fn, name="…")` |
-| Runtime edge label | `label{"msg"}` | `node >> route(router, {"yes": dest, "no": other})` |
-| After a branch | each edge is its own statement | `>> C` broadcasts `C` onto every branch that is not `END` |
+| Parallel | one edge per statement | `A >> [B, C]` fans out; `[B, C] >> D` joins so D runs once |
+| Conditional | `a >> "Yes"_name >> b` | `@router` returns a node or `END`: `A >> pick >> [B, C]` |
+| After a branch | each edge is its own statement | `>> D` joins a parallel list; after a router it is any-one. `>> END` is one edge per leaf |
 | Create vs link | Rvalue `node(g) >> props` creates; lvalue `node& >>` links | `g(fn)` registers; `>>` links. A bare function on the right is registered and linked |
-| Edge label | Mermaid text, plus `LP_style` | Conditional route. The router is an argument of `route`, not of the node. No link style |
+| Edge label | Mermaid text, plus `LP_style` | No labels. The router returns the destination node. No link style |
 | Node body | Shape and class, drawn | the function passed to `g(fn)`. No `NP_shape` or `_class` |
 | Graph config | `GP_type`, direction, output format, date format | schema at `graph(State)`; `GP_checkpointer`, `GP_entry`, `GP_finish` |
 | Entry / exit | Ordinary nodes | `START` / `END` → `__start__` / `__end__` |
-| Incomplete `>>` | `[[nodiscard]]` pending link; destructor aborts | `compile()` raises `DanglingChainError` for an empty `route(router, {})` |
+| Incomplete `>>` | `[[nodiscard]]` pending link; destructor aborts | `compile()` raises `DanglingChainError` when a router has no target list |
 | Result | `g.to_string()` | `g.compile()` → `CompiledStateGraph` |
 | sequence, gantt, classDef, note | Rendered | Not accepted (`_fill`, `_stroke`, `_color`, `_tick_*`, `LP_activate`) |
 
