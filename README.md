@@ -1,6 +1,8 @@
 # Periscope
 
-C++20 header-only library that builds Mermaid diagrams (flowchart, sequence, gantt) from typed graph objects.
+Periscope 是一套图 DSL，背后有两个后端。设计主线是一条：用 `对象(图) >> 属性…` 创建节点，用 `图 >> GP_*` 做图级配置（这里的 `>>` 就是 set），用 `a >> b >> c` 把节点连起来；出现在目标节点之前的名字（C++ 写成 `"Yes"_name`，Python 写成 `_name("Yes")`）是这条边的标签。C++20 头文件库负责把这张图渲染成 Mermaid（flowchart、sequence、gantt）。Python 包用同一套拼写把图编译成 LangGraph 的 `StateGraph`，检查点、中断和流式执行仍然交给 LangGraph。两边的分工是：C++ 只声明图并输出 Mermaid 文本，Python 只连接可执行图，彼此不改对方的实现。
+
+C++20 header-only library that builds Mermaid diagrams (flowchart, sequence, gantt) from typed graph objects. The [Python package](python/README.md) compiles the same DSL to a LangGraph `StateGraph`.
 
 ## Example 1 — Flowchart
 
@@ -125,6 +127,46 @@ gantt
     Build : 12:00, 15:30
     Test : 15:30, 17:00
 ```
+
+## Python — LangGraph
+
+The package in [`python/`](python/README.md) is the other backend. Install with `pip install -e python`, then build a graph in the same shape as the flowchart example and call `compile()`:
+
+```python
+from periscope import END, START, GP_state, NP_action, NP_router, NP_shape, _name, graph, node
+
+g = graph()
+g >> GP_state(State)
+
+plan_n = node(g) >> _name("plan") >> NP_shape.k_rectangle >> NP_action(plan)
+act_n = node(g) >> _name("act") >> NP_action(act)
+review_n = node(g) >> _name("review") >> NP_shape.k_diamond >> NP_action(review) >> NP_router(review_router)
+
+START >> plan_n >> act_n >> review_n
+review_n >> _name("pass") >> END
+review_n >> _name("fail") >> act_n
+
+app = g.compile()  # langgraph.graph.state.CompiledStateGraph
+```
+
+A full plan → act → review loop (pure Python, no model calls) is [`python/examples/plan_act_review.py`](python/examples/plan_act_review.py). A `_name` / `label` before the destination is a conditional edge: `NP_router(fn)` reads the state and returns that label. `compile()` raises `DanglingChainError` if a `>>` chain never reaches a destination.
+
+Spellings that cannot match C++ exactly:
+
+| | C++ (Mermaid) | Python (LangGraph) |
+| --- | --- | --- |
+| Graph value | `graph g;` | `g = graph()` |
+| Name | `"Start"_name` | `_name("Start")` |
+| Runtime name | `label{"msg"}` | `label("msg")` |
+| Enum | `NP_shape::k_rectangle` | `NP_shape.k_rectangle` |
+| Graph config | `g >> GP_type<>::k_flowchart` | `g >> GP_state(State)`, plus `GP_checkpointer` / `GP_entry` / `GP_finish`. Mermaid `GP_*` enums are accepted and stored, not executed |
+| Create vs link | Rvalue `node(g) >> props` creates; lvalue `node& >>` links | No rvalue overload. `node(g) >> props` is one statement. A later statement links |
+| Edge label | Mermaid text | Conditional route key chosen by `NP_router` |
+| Node body | Shape and class, drawn | `NP_action(fn)` runs. `NP_shape` and `_class` are metadata |
+| Entry / exit | Ordinary nodes | `START` / `END` → `__start__` / `__end__` |
+| Incomplete `>>` | `[[nodiscard]]` pending link; destructor aborts | `compile()` raises `DanglingChainError` |
+| Result | `g.to_string()` | `g.compile()` → `CompiledStateGraph` |
+| sequence, gantt, classDef, note | Rendered | Not this backend (`_fill`, `_stroke`, `_color`, `_tick_*`, `LP_activate`) |
 
 ## Build
 
