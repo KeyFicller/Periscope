@@ -141,7 +141,7 @@ START >> g(plan) >> g(act) >> g(review) >> route(review_router, {"pass": END, "f
 app = g.compile()  # langgraph.graph.state.CompiledStateGraph
 ```
 
-A full plan → act → review loop (pure Python, no model calls) is [`python/examples/plan_act_review.py`](python/examples/plan_act_review.py). `route(router, mapping)` is one conditional edge. A node after it is broadcast onto every branch that is not `END` (`a >> route(r, {"pass": A, "fail": B}) >> C`). A bare dict raises, because it has no router. `compile()` raises `DanglingChainError` for an empty `route(router, {})`.
+A full plan → act → review loop (pure Python, no model calls) is [`python/examples/plan_act_review.py`](python/examples/plan_act_review.py). `route(router, mapping)` is one conditional edge. A node after it is broadcast onto every branch that is not `END` (`a >> route(r, {"pass": A, "fail": B}) >> C`). A chain used as a map value contributes its first node; edges already built on that chain stay. A bare dict raises, because it has no router. `compile()` raises `DanglingChainError` for an empty `route(router, {})`.
 
 Python keeps only the subset LangGraph can run. It does not accept Mermaid-only spellings: `NP_shape`, `_class`, `LP_style` (including arrow flags), `GP_type`, `GP_output_format`, `GP_flowchart_direction`, `GP_sequence_show_number`, `GP_date_format`, or sequence / gantt / classDef / note props.
 

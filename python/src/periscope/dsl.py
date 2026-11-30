@@ -119,6 +119,24 @@ class _OpenMap:
         )
 
 
+class Chain:
+    """A ``>>`` expression. Later ``>>`` continues from the tip; the head is the entry.
+
+    A chain used as a route value contributes its head as the destination. Edges
+    already built along the chain stay in place.
+    """
+
+    def __init__(self, head: node, tip: Any):
+        self.head = head
+        self.tip = tip
+
+    def __rshift__(self, other: object) -> Chain:
+        stepped = self.tip >> other
+        while isinstance(stepped, Chain):
+            stepped = stepped.tip
+        return Chain(self.head, stepped)
+
+
 class Fan:
     """Branch targets of one conditional map. ``>> x`` broadcasts ``x`` to each."""
 
@@ -155,7 +173,7 @@ class node:
 
     def __rshift__(self, other: object) -> Any:
         if isinstance(other, Branch):
-            return self._branch(other)
+            return Chain(self, self._branch(other))
         if isinstance(other, dict):
             raise PeriscopeError(
                 "a conditional map needs a router: "
@@ -168,7 +186,7 @@ class node:
             )
         target = self.graph._resolve(other)
         self.graph._add(self, target, None)
-        return target
+        return Chain(self, target)
 
     def _branch(self, branch: Branch) -> _OpenMap | Fan:
         if self in self.graph._routers:
@@ -251,6 +269,10 @@ class graph:
         """Turn a chain operand into END, an existing node, or a newly registered one."""
         if other is END:
             return END
+        if isinstance(other, Chain):
+            if other.head.graph is not self:
+                raise PeriscopeError("Cannot link nodes that do not belong to the same graph")
+            return other.head
         if isinstance(other, node):
             return other
         if isinstance(other, str):

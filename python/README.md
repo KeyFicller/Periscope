@@ -28,7 +28,7 @@ A node written after the branch is broadcast onto every target that can continue
 a >> route(r, {"pass": A, "fail": B}) >> C   # adds A >> C and B >> C
 ```
 
-`END` is skipped in that broadcast (that branch is already finished). If every branch is `END`, the extra `>>` raises. The same node listed under two keys still produces one continuation edge. A second `route(...)` after a branch raises; branch again from the node. An empty map (`node >> route(router, {})`) is an unfinished chain: `compile()` raises `DanglingChainError` and lists it. Duplicate node names, `g.access("missing")`, and a link across two graphs raise `PeriscopeError`.
+`END` is skipped in that broadcast (that branch is already finished). If every branch is `END`, the extra `>>` raises. The same node listed under two keys still produces one continuation edge. A second `route(...)` after a branch raises; branch again from the node. An empty map (`node >> route(router, {})`) is an unfinished chain: `compile()` raises `DanglingChainError` and lists it. A chain written as a map value contributes its first node; the edges already built on that chain stay. `a >> route(...) >> g(c) >> route(...)` branches again from `c` after the broadcast. Duplicate node names, `g.access("missing")`, and a link across two graphs raise `PeriscopeError`.
 
 ## C++ vs Python
 

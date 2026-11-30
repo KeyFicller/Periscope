@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import operator
 from pathlib import Path
-from typing import TypedDict
+from typing import Annotated, TypedDict
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
@@ -285,10 +286,170 @@ def test_dict_value_function_is_registered_and_plain_call_is_a_node():
         return state
 
     start = g(nodes["A"])
-    linked = start >> downstream
-    assert linked.name == "downstream"
+    start >> downstream
     assert g.access("downstream").fn is downstream
-    assert choose is not linked
+    assert "downstream" not in g._routers
+
+
+class Nest(TypedDict):
+    a: str
+    b: str
+    c: str
+    n: int
+    log: list[str]
+
+
+def _nest_fns() -> dict:
+    def top(state: Nest) -> dict:
+        return {"log": state["log"] + ["top"], "n": state["n"] + 1}
+
+    def mid(state: Nest) -> dict:
+        return {"log": state["log"] + ["mid"], "b": "q" if state["n"] > 1 else state["b"]}
+
+    def low(state: Nest) -> dict:
+        return {"log": state["log"] + ["low"]}
+
+    def leaf(state: Nest) -> dict:
+        return {"log": state["log"] + ["leaf"]}
+
+    def side(state: Nest) -> dict:
+        return {"log": state["log"] + ["side"]}
+
+    def other(state: Nest) -> dict:
+        return {"log": state["log"] + ["other"]}
+
+    def sink(state: Nest) -> dict:
+        return {"log": state["log"] + ["sink"]}
+
+    def r1(state: Nest) -> str:
+        return state["a"]
+
+    def r2(state: Nest) -> str:
+        return state["b"]
+
+    def r3(state: Nest) -> str:
+        return state["c"]
+
+    return locals()
+
+
+def test_nested_route_value_uses_chain_head():
+    fns = _nest_fns()
+    g = graph(Nest)
+    START >> g(fns["top"]) >> route(fns["r1"], {
+        "x": g(fns["mid"]) >> route(fns["r2"], {"p": g(fns["leaf"]), "q": g(fns["side"])}),
+        "y": g(fns["other"]),
+    })
+    g(fns["leaf"]) >> END
+    g(fns["side"]) >> END
+    g(fns["other"]) >> END
+    app = g.compile()
+    assert app.invoke({"a": "y", "b": "p", "c": "m", "n": 0, "log": []})["log"] == ["top", "other"]
+    assert app.invoke({"a": "x", "b": "p", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "leaf"]
+    assert app.invoke({"a": "x", "b": "q", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "side"]
+    edges = {(e.source, e.target, e.conditional, e.data) for e in app.get_graph().edges}
+    assert ("top", "mid", True, "x") in edges
+    assert ("top", "leaf", True, "x") not in edges
+    assert ("mid", "leaf", True, "p") in edges
+    assert ("mid", "side", True, "q") in edges
+
+
+def test_broadcast_then_branch():
+    fns = _nest_fns()
+    g = graph(Nest)
+    START >> g(fns["top"]) >> route(fns["r1"], {"p": g(fns["mid"]), "q": g(fns["side"])}) >> g(fns["low"]) >> route(
+        fns["r2"], {"m": g(fns["leaf"]), "n": END}
+    )
+    g(fns["leaf"]) >> END
+    app = g.compile()
+    base = {"b": "m", "c": "m", "n": 0, "log": []}
+    assert app.invoke({"a": "p", **base})["log"] == ["top", "mid", "low", "leaf"]
+    assert app.invoke({"a": "q", **base})["log"] == ["top", "side", "low", "leaf"]
+    assert app.invoke({"a": "p", "b": "n", "c": "m", "n": 0, "log": []})["log"] == ["top", "mid", "low"]
+
+
+def test_nested_loop_back_to_outer_node():
+    fns = _nest_fns()
+    g = graph(Nest)
+    START >> g(fns["top"]) >> route(fns["r1"], {
+        "x": g(fns["mid"]) >> route(fns["r2"], {"p": g(fns["top"]), "q": g(fns["leaf"])}),
+        "y": END,
+    })
+    g(fns["leaf"]) >> END
+    app = g.compile()
+    # n starts at 0. top bumps n to 1 and leaves b as "p", so mid routes back to top.
+    # top then bumps n to 2 and mid rewrites b to "q", so the inner route exits to leaf.
+    final = app.invoke({"a": "x", "b": "p", "c": "m", "n": 0, "log": []})
+    assert final["log"] == ["top", "mid", "top", "mid", "leaf"]
+
+
+def test_nested_end_and_broadcast():
+    class Joined(TypedDict):
+        a: str
+        b: str
+        log: Annotated[list[str], operator.add]
+
+    def stamp(name: str):
+        def step(_state) -> dict:
+            return {"log": [name]}
+
+        step.__name__ = name
+        return step
+
+    def r1(state) -> str:
+        return state["a"]
+
+    def r2(state) -> str:
+        return state["b"]
+
+    g = graph(Joined)
+    top, mid, low, side, other = (g(stamp(name)) for name in ("top", "mid", "low", "side", "other"))
+    START >> top >> route(r1, {
+        "x": mid >> route(r2, {"p": END, "q": low}) >> side,
+        "y": END,
+    }) >> other >> END
+    app = g.compile()
+    assert app.invoke({"a": "y", "b": "p", "log": []})["log"] == ["top"]
+    assert app.invoke({"a": "x", "b": "p", "log": []})["log"] == ["top", "mid", "other"]
+    both = app.invoke({"a": "x", "b": "q", "log": []})["log"]
+    assert both[:2] == ["top", "mid"]
+    assert set(both) == {"top", "mid", "low", "side", "other"}
+    assert both.index("low") < both.index("side")
+
+
+def test_deep_nesting_three_levels():
+    fns = _nest_fns()
+    g = graph(Nest)
+    START >> g(fns["top"]) >> route(fns["r1"], {
+        "x": g(fns["mid"]) >> route(fns["r2"], {
+            "p": g(fns["low"]) >> route(fns["r3"], {"m": g(fns["leaf"]), "n": END}),
+            "q": g(fns["side"]),
+        }),
+        "y": g(fns["other"]),
+    })
+    g(fns["leaf"]) >> g(fns["sink"]) >> END
+    g(fns["side"]) >> END
+    g(fns["other"]) >> END
+    app = g.compile()
+    base = {"n": 0, "log": []}
+    assert app.invoke({"a": "y", "b": "p", "c": "m", **base})["log"] == ["top", "other"]
+    assert app.invoke({"a": "x", "b": "q", "c": "m", **base})["log"] == ["top", "mid", "side"]
+    assert app.invoke({"a": "x", "b": "p", "c": "n", **base})["log"] == ["top", "mid", "low"]
+    assert app.invoke({"a": "x", "b": "p", "c": "m", **base})["log"] == ["top", "mid", "low", "leaf", "sink"]
+    edges = {(e.source, e.target, e.conditional, e.data) for e in app.get_graph().edges}
+    assert edges == {
+        (LG_START, "top", False, None),
+        ("top", "mid", True, "x"),
+        ("top", "other", True, "y"),
+        ("mid", "low", True, "p"),
+        ("mid", "side", True, "q"),
+        ("low", "leaf", True, "m"),
+        ("low", LG_END, True, "n"),
+        ("leaf", "sink", False, None),
+        ("sink", LG_END, False, None),
+        ("side", LG_END, False, None),
+        ("other", LG_END, False, None),
+    }
 
 
 def test_example_plan_act_review():
