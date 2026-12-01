@@ -32,13 +32,12 @@ def review(state: State) -> dict:
 
 def run(initial: State | None = None) -> State:
     g = graph(State)
-    act_n = g(act)
 
     @router
     def judge(state: State):
-        return END if state["attempts"] >= 2 else act_n
+        return END if state["attempts"] >= 2 else g(act)
 
-    START >> g(plan) >> act_n >> g(review) >> judge >> [END, act_n]
+    START >> g(plan) >> g(act) >> g(review) >> judge >> [END, g(act)]
     if initial is None:
         initial = {"task": "ship the dsl", "plan": "", "draft": "", "notes": [], "attempts": 0}
     return g.compile().invoke(initial)
